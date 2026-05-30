@@ -1,9 +1,10 @@
 # Cardputer AI 速记终端
 
-把 **M5Stack Cardputer** 变成一个掌上「速记 + AI」终端：
-- **打字 + Enter** → 作为带时间戳的段落追加进**飞书知识库文档**
-- **`/` 开头 + Enter** → 交给 **DeepSeek** 处理小任务（总结 / 改写 / 答疑 / 转待办），结果也一并存档
+把 **M5Stack Cardputer** 变成一个掌上「速记 + AI」终端，**直接打字跟它说话**，AI 自动判断意图：
+- 像在**记事** → 帮你整理成带时间戳的条目，存入**飞书知识库文档**
+- 像在**提问 / 闲聊** → **流式**给出简短回答（打字机效果）
 - **全程设备直连云端，不依赖 Mac/PC**：插电开机即用
+- 长回复可滚屏查看
 
 ---
 
@@ -52,11 +53,13 @@ pio run -e cardputer -t upload
 
 | 操作 | 效果 |
 |------|------|
-| 打字 + `Enter` | 记录 → 追加进飞书文档（带 `[MM-DD HH:MM]` 时间戳）|
-| `/` 开头 + `Enter` | 问 DeepSeek，答案显示并存档 |
+| 打字 + `Enter` | 发给 AI，自动判断：**记事**→整理后存入飞书（带 `[MM-DD HH:MM]` 时间戳）；**提问**→流式回答 |
+| `Fn` + `;` / `.` | 上 / 下滚动查看长回复 |
+| 空输入按 `Enter` | 长回复整屏翻页（到底回顶部）|
 | `Backspace` | 删除字符 |
 
 > 设备键盘是英文 QWERTY，无中文输入法 → 打英文/拼音；AI 可用中文回复。
+> 意图识别：AI 输出首字符 `1`=记录 / `2`=问答，固件据此路由（见 `INTENT_PROMPT`）。
 
 ---
 
@@ -97,5 +100,6 @@ pio run -e cardputer -t upload
 
 ## 历史方案演进
 
-1. **v1（已弃用）**：Cardputer → 局域网 → Mac 上的 `claude_bridge.py` → 调用本机 `claude` CLI（用 Claude 订阅）。优点免 API key，缺点强依赖 Mac 开机。
-2. **v2（当前）**：Cardputer 直连 DeepSeek + 飞书，完全独立于 Mac。
+1. **v1（已弃用）**：Cardputer → 局域网 → Mac 上的 `claude_bridge.py` → 本机 `claude` CLI（Claude 订阅）。免 API key 但强依赖 Mac 开机。
+2. **v2**：Cardputer 直连 DeepSeek + 飞书，独立于 Mac。前缀式（默认记录 / `/` 问 AI）。
+3. **v3（当前）**：全对话 + 智能意图识别（AI 自动判断记录 vs 问答）+ DeepSeek 流式输出 + 长回复滚屏。

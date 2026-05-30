@@ -1,8 +1,10 @@
 /**
- * Cardputer 速记 + AI 终端 (v2.1, 全国内直连, 不依赖 Mac)
- *  - 默认：打字 → Enter → 作为段落追加进「飞书知识库文档」(带时间戳)
- *  - 以 / 开头：交给 DeepSeek 处理小任务（总结/改写/答疑），结果也存档
- * 复用单个 TLS 客户端，避免反复分配导致的崩溃。
+ * Cardputer AI 速记终端 (v3)
+ *  - 全对话 + 智能意图：直接打字 → AI 判断「记录」还是「问答」并执行
+ *    · 记录 → 整理后存入飞书文档（带时间戳）
+ *    · 问答 → 流式显示答案
+ *  - AI 流式输出（打字机效果）
+ *  - 长回复滚屏：Fn+;/. 或 空输入按 Enter 翻页
  */
 #include <M5Cardputer.h>
 #include <WiFi.h>
@@ -13,14 +15,17 @@
 #include <time.h>
 #include "config.h"
 
-static const char* AI_SYSTEM =
-    "你是装在速记掌机里的中文AI助手，帮用户快速处理小任务（总结、改写、出主意、答疑、转待办）。"
-    "回答必须简短，60字以内，直接给结论，不要寒暄、不要用Markdown。";
+// 意图识别 system prompt：第一个字符 1=记录 / 2=问答
+static const char* INTENT_PROMPT =
+    "你是掌机速记助手，判断用户每句话的意图并严格按格式输出：\n"
+    "- 若用户在记录事项/想法/待办/信息：第一个字符输出数字 1，紧跟你帮其整理后的简洁记录文本。\n"
+    "- 若用户在提问/闲聊/下达指令：第一个字符输出数字 2，紧跟简短中文回答（60字内）。\n"
+    "硬性要求：输出的第一个字符必须是 1 或 2，后面不要加引号或任何其它前缀。";
 
-// ---- 屏幕布局（旋转后 240x135）----
 static const int SCR_W = 240, SCR_H = 135;
 static const int TOP_H = 15, INPUT_H = 16;
 static const int CHAT_Y = TOP_H, CHAT_H = SCR_H - TOP_H - INPUT_H;
+static const int LINE_H = 16;
 
 #define C_BG TFT_BLACK
 #define C_TOP 0x2945
@@ -32,15 +37,23 @@ static const int CHAT_Y = TOP_H, CHAT_H = SCR_H - TOP_H - INPUT_H;
 #define C_INBG 0x1082
 
 M5Canvas chat(&M5Cardputer.Display);
-WiFiClientSecure tls;  // 全局复用
+WiFiClientSecure tls;
 
-String inputBuf = "";
-String lastUser = "";
-String lastReply = "开机中…";
+String inputBuf = "", lastUser = "", lastReply = "开机中…";
 uint16_t replyColor = C_AI;
+int scrollOffset = 0, maxScroll = 0;
+bool stickBottom = true;
 
 String feishuToken = "";
 unsigned long feishuTokenExp = 0;
+
+String nowStamp() {
+    struct tm t;
+    if (!getLocalTime(&t, 200)) return "";
+    char b[20];
+    strftime(b, sizeof(b), "%m-%d %H:%M", &t);
+    return String(b);
+}
 
 // ---------------- 显示 ----------------
 void drawTop() {
@@ -50,7 +63,7 @@ void drawTop() {
     d.setTextSize(1);
     d.setTextColor(TFT_WHITE, C_TOP);
     d.setCursor(3, 4);
-    d.print("note->feishu  /=AI");
+    d.print("AI speed-note");
     String w = WiFi.isConnected() ? (String(WiFi.RSSI()) + "dB") : "no wifi";
     int tw = d.textWidth(w);
     d.setCursor(SCR_W - tw - 3, 4);
@@ -59,17 +72,32 @@ void drawTop() {
 }
 
 void drawChat() {
+    // 测量：先在 offset 0 渲染一次拿内容总高
     chat.fillSprite(C_BG);
     chat.setFont(&fonts::efontCN_16);
     chat.setTextSize(1);
     chat.setTextWrap(true);
     chat.setCursor(0, 0);
-    if (lastUser.length()) {
-        chat.setTextColor(C_USER);
-        chat.println(lastUser);
-    }
+    if (lastUser.length()) { chat.setTextColor(C_USER); chat.println(lastUser); }
     chat.setTextColor(replyColor);
     chat.print(lastReply);
+    int contentH = chat.getCursorY();
+    maxScroll = contentH > CHAT_H ? (contentH - CHAT_H) : 0;
+    if (stickBottom) scrollOffset = maxScroll;
+    if (scrollOffset < 0) scrollOffset = 0;
+    if (scrollOffset > maxScroll) scrollOffset = maxScroll;
+    // 真正渲染（带滚动偏移）
+    chat.fillSprite(C_BG);
+    chat.setCursor(0, -scrollOffset);
+    if (lastUser.length()) { chat.setTextColor(C_USER); chat.println(lastUser); }
+    chat.setTextColor(replyColor);
+    chat.print(lastReply);
+    // 右侧滚动条
+    if (maxScroll > 0) {
+        int barH = CHAT_H * CHAT_H / contentH;
+        int barY = (CHAT_H - barH) * scrollOffset / maxScroll;
+        chat.fillRect(SCR_W - 2, barY, 2, barH, TFT_DARKGREY);
+    }
     chat.pushSprite(0, CHAT_Y);
 }
 
@@ -88,48 +116,16 @@ void drawInput() {
 }
 
 void redrawAll() { drawTop(); drawChat(); drawInput(); }
-
-void setReply(const String& s, uint16_t col) {
-    lastReply = s;
-    replyColor = col;
+void setReply(const String& s, uint16_t col, bool stick = true) {
+    lastReply = s; replyColor = col; stickBottom = stick;
     redrawAll();
 }
 
-// 当前时间戳（NTP 同步后才有，否则返回空）
-String nowStamp() {
-    struct tm t;
-    if (!getLocalTime(&t, 200)) return "";
-    char buf[20];
-    strftime(buf, sizeof(buf), "%m-%d %H:%M", &t);
-    return String(buf);
-}
-
 // ---------------- WiFi ----------------
-bool connectWiFi() {
-    WiFi.mode(WIFI_STA);
-    WiFi.setSleep(false);
-    for (int attempt = 1; attempt <= 100 && WiFi.status() != WL_CONNECTED; attempt++) {
-        WiFi.begin(WIFI_SSID, WIFI_PASS);
-        unsigned long start = millis();
-        while (WiFi.status() != WL_CONNECTED && millis() - start < 12000) {
-            setReply("连 WiFi… 第" + String(attempt) + "次", C_AI);
-            delay(400);
-        }
-        if (WiFi.status() == WL_CONNECTED) return true;
-        WiFi.disconnect(true);
-        delay(1000);
-    }
-    return false;
-}
-
-// ---------------- 通用 HTTPS POST ----------------
-int httpsPOST(const String& url, const String& auth, const String& body, String& out) {
+void ensureWifi() {
     WiFi.setSleep(false);
     esp_wifi_set_ps(WIFI_PS_NONE);
-    // 坏态（断开 或 RSSI=0 射频异常）→ 强制彻底重连，重置射频
     if (WiFi.status() != WL_CONNECTED || WiFi.RSSI() == 0) {
-        Serial.printf("[net] bad state st=%d rssi=%d -> full reconnect\n",
-                      (int)WiFi.status(), (int)WiFi.RSSI());
         WiFi.disconnect(true);
         delay(300);
         WiFi.mode(WIFI_STA);
@@ -139,6 +135,28 @@ int httpsPOST(const String& url, const String& auth, const String& body, String&
         while (WiFi.status() != WL_CONNECTED && millis() - w < 12000) delay(200);
         esp_wifi_set_ps(WIFI_PS_NONE);
     }
+}
+
+bool connectWiFi() {
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    for (int a = 1; a <= 100 && WiFi.status() != WL_CONNECTED; a++) {
+        WiFi.begin(WIFI_SSID, WIFI_PASS);
+        unsigned long s = millis();
+        while (WiFi.status() != WL_CONNECTED && millis() - s < 12000) {
+            setReply("连 WiFi… 第" + String(a) + "次", C_AI);
+            delay(400);
+        }
+        if (WiFi.status() == WL_CONNECTED) return true;
+        WiFi.disconnect(true);
+        delay(1000);
+    }
+    return false;
+}
+
+// ---------------- 飞书：POST（带重试）----------------
+int httpsPOST(const String& url, const String& auth, const String& body, String& out) {
+    ensureWifi();
     int code = -1;
     for (int attempt = 1; attempt <= 3; attempt++) {
         tls.stop();
@@ -155,14 +173,12 @@ int httpsPOST(const String& url, const String& auth, const String& body, String&
         out = (code > 0) ? http.getString() : http.errorToString(code);
         http.end();
         tls.stop();
-        Serial.printf("[http] try%d code=%d %s\n", attempt, code, url.c_str());
-        if (code > 0) break;   // 拿到 HTTP 响应（含 4xx）即停止
-        delay(700);            // 传输层失败 → 重试
+        if (code > 0) break;
+        delay(700);
     }
     return code;
 }
 
-// ---------------- 飞书：tenant_access_token（带缓存）----------------
 bool feishuEnsureToken() {
     if (feishuToken.length() && millis() < feishuTokenExp) return true;
     JsonDocument req;
@@ -170,88 +186,158 @@ bool feishuEnsureToken() {
     req["app_secret"] = FEISHU_APP_SECRET;
     String body, out;
     serializeJson(req, body);
-    int code = httpsPOST("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
-                         "", body, out);
+    int code = httpsPOST("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal", "", body, out);
     if (code != 200) { lastReply = "飞书token HTTP" + String(code); return false; }
     JsonDocument d;
-    if (deserializeJson(d, out)) { lastReply = "飞书token解析失败"; return false; }
+    if (deserializeJson(d, out)) return false;
     if ((int)(d["code"] | -1) != 0) { lastReply = String("飞书:") + (const char*)(d["msg"] | "err"); return false; }
     feishuToken = String((const char*)(d["tenant_access_token"] | ""));
-    long expire = d["expire"] | 7200;
-    feishuTokenExp = millis() + (unsigned long)((expire - 120) * 1000L);
+    feishuTokenExp = millis() + (unsigned long)(((long)(d["expire"] | 7200) - 120) * 1000L);
     return feishuToken.length() > 0;
 }
 
-// ---------------- 飞书：把一条记录追加进知识库文档（顶部）----------------
 bool feishuSaveNote(const String& text) {
     if (!feishuEnsureToken()) return false;
     String url = String("https://open.feishu.cn/open-apis/docx/v1/documents/") +
                  FEISHU_DOC_ID + "/blocks/" + FEISHU_DOC_ID + "/children";
     JsonDocument req;
-    req["index"] = 0;  // 0 = 追加到文档最前（最新在上）
+    req["index"] = 0;
     JsonObject blk = req["children"].to<JsonArray>().add<JsonObject>();
-    blk["block_type"] = 2;  // 文本段落
-    JsonObject tr = blk["text"]["elements"].to<JsonArray>().add<JsonObject>();
-    tr["text_run"]["content"] = text;
+    blk["block_type"] = 2;
+    blk["text"]["elements"].to<JsonArray>().add<JsonObject>()["text_run"]["content"] = text;
     String body, out;
     serializeJson(req, body);
     int code = httpsPOST(url, String("Bearer ") + feishuToken, body, out);
-    if (code == 401) {  // token 失效，刷新重试一次
-        feishuToken = "";
-        if (!feishuEnsureToken()) return false;
-        code = httpsPOST(url, String("Bearer ") + feishuToken, body, out);
-    }
+    if (code == 401) { feishuToken = ""; if (feishuEnsureToken()) code = httpsPOST(url, String("Bearer ") + feishuToken, body, out); }
     if (code != 200) { lastReply = "飞书写入 HTTP" + String(code); return false; }
     JsonDocument d;
-    if (deserializeJson(d, out)) { lastReply = "飞书解析失败"; return false; }
+    if (deserializeJson(d, out)) return false;
     if ((int)(d["code"] | -1) != 0) { lastReply = String("飞书:") + (const char*)(d["msg"] | "err"); return false; }
     return true;
 }
 
-// ---------------- DeepSeek ----------------
-String askAI(const String& q) {
-    JsonDocument req;
-    req["model"] = DEEPSEEK_MODEL;
-    req["stream"] = false;
-    JsonArray msgs = req["messages"].to<JsonArray>();
-    { JsonObject m = msgs.add<JsonObject>(); m["role"] = "system"; m["content"] = AI_SYSTEM; }
-    { JsonObject m = msgs.add<JsonObject>(); m["role"] = "user"; m["content"] = q; }
-    String body, out;
-    serializeJson(req, body);
-    int code = httpsPOST("https://api.deepseek.com/v1/chat/completions",
-                         String("Bearer ") + DEEPSEEK_KEY, body, out);
-    if (code != 200) return "[AI HTTP" + String(code) + "] " + out.substring(0, 80);
-    JsonDocument d;
-    if (deserializeJson(d, out)) return "[AI 解析失败]";
-    const char* c = d["choices"][0]["message"]["content"];
-    return c ? String(c) : "[AI 无回复]";
+// 去掉首位意图标记，返回展示内容
+String stripMarker(const String& full) {
+    if (full.length() && (full[0] == '1' || full[0] == '2')) {
+        String s = full.substring(1);
+        s.trim();
+        return s;
+    }
+    return full;
 }
 
-// ---------------- 提交 ----------------
+// ---------------- DeepSeek 流式 ----------------
+// 返回完整文本（首字符为意图标记）；过程中流式渲染到屏幕
+String askAIStream(const String& userInput) {
+    JsonDocument req;
+    req["model"] = DEEPSEEK_MODEL;
+    req["stream"] = true;
+    JsonArray msgs = req["messages"].to<JsonArray>();
+    { JsonObject m = msgs.add<JsonObject>(); m["role"] = "system"; m["content"] = INTENT_PROMPT; }
+    { JsonObject m = msgs.add<JsonObject>(); m["role"] = "user"; m["content"] = userInput; }
+    String body;
+    serializeJson(req, body);
+
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        ensureWifi();
+        tls.stop();
+        tls.setInsecure();
+        tls.setTimeout(20);
+        HTTPClient http;
+        http.setConnectTimeout(8000);
+        http.setTimeout(25000);
+        http.setReuse(false);
+        if (!http.begin(tls, "https://api.deepseek.com/v1/chat/completions")) { tls.stop(); delay(600); continue; }
+        http.addHeader("Content-Type", "application/json");
+        http.addHeader("Authorization", String("Bearer ") + DEEPSEEK_KEY);
+        const char* hdrs[] = {"Transfer-Encoding"};
+        http.collectHeaders(hdrs, 1);
+        int code = http.POST(body);
+        if (code != 200) {
+            String e = (code > 0) ? http.getString() : String("");
+            http.end();
+            tls.stop();
+            if (code > 0) return "2[AI HTTP" + String(code) + "] " + e.substring(0, 60);
+            delay(700);
+            continue;  // 传输层失败 → 重连重试
+        }
+        bool chunked = http.header("Transfer-Encoding").indexOf("chunked") >= 0;
+        WiFiClient* s = http.getStreamPtr();
+        String full = "", buf = "";
+        unsigned long last = millis();
+        bool done = false;
+        while (!done && http.connected() && millis() - last < 25000) {
+            if (!s->available()) { delay(5); continue; }
+            last = millis();
+            if (chunked) {
+                String sizeLine = s->readStringUntil('\n');
+                sizeLine.trim();
+                if (sizeLine.length() == 0) continue;
+                long clen = strtol(sizeLine.c_str(), nullptr, 16);
+                if (clen <= 0) break;
+                String chunk;
+                chunk.reserve(clen + 1);
+                while ((long)chunk.length() < clen && (s->available() || http.connected()) && millis() - last < 25000) {
+                    if (s->available()) { chunk += (char)s->read(); last = millis(); }
+                    else delay(1);
+                }
+                s->read(); s->read();  // \r\n
+                buf += chunk;
+            } else {
+                buf += s->readStringUntil('\n');
+                buf += "\n";
+            }
+            int nl;
+            while ((nl = buf.indexOf('\n')) >= 0) {
+                String line = buf.substring(0, nl);
+                buf.remove(0, nl + 1);
+                line.trim();
+                if (!line.startsWith("data:")) continue;
+                String data = line.substring(5);
+                data.trim();
+                if (data == "[DONE]") { done = true; break; }
+                JsonDocument d;
+                if (deserializeJson(d, data)) continue;
+                const char* c = d["choices"][0]["delta"]["content"];
+                if (c && *c) {
+                    full += c;
+                    lastReply = stripMarker(full);
+                    if (lastReply.length() == 0) lastReply = "…";
+                    stickBottom = true;
+                    drawChat();
+                }
+            }
+        }
+        http.end();
+        tls.stop();
+        return full;
+    }
+    return "2[AI 连接失败，请重试]";
+}
+
+// ---------------- 提交（核心交互）----------------
 void submit() {
     String q = inputBuf;
     inputBuf = "";
     q.trim();
     if (q.length() == 0) return;
 
-    String ts = nowStamp();
-    String pre = ts.length() ? ("[" + ts + "] ") : "";
+    lastUser = "> " + q;
+    scrollOffset = 0;
+    setReply("…", C_AI);
 
-    if (q.startsWith("/")) {  // ===== AI 模式 =====
-        String ask = q.substring(1);
-        ask.trim();
-        if (ask.length() == 0) return;
-        lastUser = "AI> " + ask;
-        setReply("思考中…", C_AI);
-        String ans = askAI(ask);
-        setReply(ans, C_AI);
-        feishuSaveNote(pre + "[AI] " + ask + " => " + ans);  // 同时存档
-    } else {                  // ===== 记录模式 =====
-        lastUser = "记> " + q;
-        setReply("保存中…", C_AI);
-        bool ok = feishuSaveNote(pre + q);
-        if (ok) setReply("已记录到飞书 √", C_OK);
-        else setReply("保存失败: " + lastReply, C_ERR);
+    String full = askAIStream(q);
+    char marker = full.length() ? full[0] : '2';
+    String content = stripMarker(full);
+
+    if (marker == '1') {  // 记录
+        String ts = nowStamp();
+        String pre = ts.length() ? ("[" + ts + "] ") : "";
+        bool ok = feishuSaveNote(pre + content);
+        setReply((ok ? "已记录 √\n" : "保存失败:" + lastReply + "\n") + content,
+                 ok ? C_OK : C_ERR);
+    } else {  // 问答（流式已显示，定格）
+        setReply(content.length() ? content : "(空)", C_AI);
     }
 }
 
@@ -269,24 +355,41 @@ void setup() {
     if (connectWiFi()) {
         configTime(8 * 3600, 0, "ntp.aliyun.com", "ntp.tencent.com", "cn.pool.ntp.org");
         setReply("联网成功，预热中…", C_AI);
-        delay(800);
-        feishuEnsureToken();  // 预取 token + 预热 TLS/DNS
-        setReply("就绪。打字=记录，/开头=问AI", C_OK);
+        feishuEnsureToken();
+        setReply("就绪。直接打字跟我说话：\n记事我帮你存飞书，提问我直接答。", C_OK);
     } else {
         setReply("WiFi 连接失败，检查 config.h", C_ERR);
     }
 }
 
 void loop() {
-    // 只扫键盘（不调 M5.update，避免其电源/ADC 轮询干扰 WiFi）
     M5Cardputer.Keyboard.updateKeyList();
     M5Cardputer.Keyboard.updateKeysState();
     if (M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()) {
         auto st = M5Cardputer.Keyboard.keysState();
+        // 滚屏：Fn + ; / .
+        if (st.fn) {
+            for (auto c : st.word) {
+                if (c == ';') { stickBottom = false; scrollOffset -= LINE_H; }
+                if (c == '.') { stickBottom = false; scrollOffset += LINE_H; }
+            }
+            drawChat();
+            return;
+        }
         bool changed = false;
         for (auto c : st.word) { inputBuf += c; changed = true; }
         if (st.del && inputBuf.length() > 0) { inputBuf.remove(inputBuf.length() - 1); changed = true; }
-        if (st.enter) { submit(); return; }
+        if (st.enter) {
+            if (inputBuf.length() > 0) { submit(); return; }
+            // 空输入按 Enter：长回复翻页
+            if (maxScroll > 0) {
+                stickBottom = false;
+                scrollOffset += CHAT_H - LINE_H;
+                if (scrollOffset > maxScroll) scrollOffset = 0;  // 到底回到顶
+                drawChat();
+            }
+            return;
+        }
         if (changed) drawInput();
     }
     delay(10);
