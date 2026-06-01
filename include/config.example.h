@@ -17,7 +17,5 @@
 #define FEISHU_APP_SECRET  "你的appsecret"   // 需开通 docx:document 权限并发布版本
 #define FEISHU_DOC_ID      "你的文档token"   // 应用有写权限的 docx document_id
 
-// ---- 语音识别：Mac 上的开源 whisper.cpp 服务（局域网）----
-//  Mac 需运行 mac-stt/whisper_stt_server.py（见 README）
-#define MAC_STT_HOST   "192.168.1.x"        // 跑 whisper 服务的 Mac 局域网 IP
-#define MAC_STT_PORT   8090
+// ---- 语音识别：复用智谱 glm-asr（设备直连，无需额外配置）----
+//  语音输入用同一个 ZHIPU_KEY 调 glm-asr 转写，完全不依赖 Mac

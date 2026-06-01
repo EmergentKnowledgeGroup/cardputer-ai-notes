@@ -384,21 +384,43 @@ void submit() {
     }
 }
 
-// ---------------- 语音：Mac whisper 服务（局域网，原始 PCM）----------------
-String macSTT(const uint8_t* pcm, size_t bytes) {
+// ---------------- 语音：智谱 glm-asr（设备直连，multipart 上传 WAV）----------------
+#define STT_BND "----cardputerBoundaryX7y9Q"
+
+// 写 16kHz/16bit/单声道 WAV 头(44字节)
+void writeWavHeader(uint8_t* h, uint32_t dataLen) {
+    uint32_t sr = 16000, br = sr * 2, riff = 36 + dataLen;
+    memcpy(h, "RIFF", 4);
+    h[4] = riff; h[5] = riff >> 8; h[6] = riff >> 16; h[7] = riff >> 24;
+    memcpy(h + 8, "WAVEfmt ", 8);
+    h[16] = 16; h[17] = 0; h[18] = 0; h[19] = 0;
+    h[20] = 1; h[21] = 0; h[22] = 1; h[23] = 0;
+    h[24] = sr; h[25] = sr >> 8; h[26] = sr >> 16; h[27] = sr >> 24;
+    h[28] = br; h[29] = br >> 8; h[30] = br >> 16; h[31] = br >> 24;
+    h[32] = 2; h[33] = 0; h[34] = 16; h[35] = 0;
+    memcpy(h + 36, "data", 4);
+    h[40] = dataLen; h[41] = dataLen >> 8; h[42] = dataLen >> 16; h[43] = dataLen >> 24;
+}
+
+// 上传已拼好的 multipart body 到智谱语音识别
+String zhipuTranscribe(uint8_t* body, size_t len) {
     ensureWifi();
-    WiFiClient client;  // 明文 HTTP（局域网，无需 TLS）
-    HTTPClient http;
-    http.setConnectTimeout(5000);
-    http.setTimeout(90000);  // whisper 转写需要几秒
-    String url = String("http://") + MAC_STT_HOST + ":" + String(MAC_STT_PORT) + "/stt";
-    if (!http.begin(client, url)) { lastReply = "STT连接失败"; return ""; }
-    http.addHeader("Content-Type", "application/octet-stream");
-    int code = http.POST((uint8_t*)pcm, bytes);
-    String out = (code > 0) ? http.getString() : http.errorToString(code);
-    http.end();
+    String out; int code = -1;
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        tls.stop(); tls.setInsecure(); tls.setTimeout(15);
+        HTTPClient http;
+        http.setConnectTimeout(8000); http.setTimeout(30000); http.setReuse(false);
+        if (!http.begin(tls, "https://open.bigmodel.cn/api/paas/v4/audio/transcriptions")) { tls.stop(); delay(500); continue; }
+        http.addHeader("Content-Type", "multipart/form-data; boundary=" STT_BND);
+        http.addHeader("Authorization", String("Bearer ") + ZHIPU_KEY);
+        code = http.POST(body, len);
+        out = (code > 0) ? http.getString() : http.errorToString(code);
+        http.end(); tls.stop();
+        if (code > 0) break;
+        delay(700);
+    }
     Serial.printf("[stt] http=%d resp=%s\n", code, out.substring(0, 160).c_str());
-    if (code != 200) { lastReply = "STT(Mac)HTTP" + String(code) + " 查Mac服务/IP"; return ""; }
+    if (code != 200) { lastReply = "STT HTTP" + String(code); return ""; }
     JsonDocument d;
     if (deserializeJson(d, out)) { lastReply = "STT解析失败"; return ""; }
     const char* t = d["text"];
@@ -407,42 +429,64 @@ String macSTT(const uint8_t* pcm, size_t bytes) {
 
 // ---------------- 语音录制 + 识别 ----------------
 void voiceCapture() {
-    const size_t MAXN = (size_t)4 * 16000;  // 最长 4s
-    int16_t* pcm = (int16_t*)malloc(MAXN * sizeof(int16_t));
-    if (!pcm) { setReply("内存不足，无法录音", C_ERR); return; }
+    // 预构造 multipart 前导，并补齐 filename 使 PCM 偏移 4 字节对齐（DMA 安全）
+    String fn = "a.wav";
+    String pre = "--" STT_BND "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nglm-asr\r\n"
+                 "--" STT_BND "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + fn +
+                 "\"\r\nContent-Type: audio/wav\r\n\r\n";
+    while ((pre.length() % 4) != 0) {
+        fn = "a" + fn;
+        pre = "--" STT_BND "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nglm-asr\r\n"
+              "--" STT_BND "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + fn +
+              "\"\r\nContent-Type: audio/wav\r\n\r\n";
+    }
+    String postb = "\r\n--" STT_BND "--\r\n";
+    size_t preLen = pre.length(), postLen = postb.length();
+    // 自适应时长：从 5s 起，内存不够自动缩短（单缓冲零拷贝，永不 OOM）
+    size_t MAXN = 0;
+    uint8_t* buf = NULL;
+    for (int secs = 5; secs >= 2 && !buf; secs--) {
+        MAXN = (size_t)secs * 16000;
+        buf = (uint8_t*)malloc(preLen + 44 + MAXN * 2 + postLen);
+    }
+    if (!buf) { setReply("内存不足，无法录音", C_ERR); return; }
+    int16_t* pcm = (int16_t*)(buf + preLen + 44);  // 录音直接录进缓冲中部
     lastUser = "🎤 语音输入";
     setReply("准备…", C_AI);
-    // 关 WiFi 再录音：否则 WiFi 射频会严重干扰 PDM 麦克风（实测噪声 6190→12）
+    // 关 WiFi 再录音：否则 WiFi 射频严重干扰 PDM 麦克风（实测噪声 6190→12）
     WiFi.mode(WIFI_OFF);
     delay(250);
     M5Cardputer.Speaker.end();
     auto mc = M5Cardputer.Mic.config();
-    mc.magnification = 12;  // 灵敏度与不削顶折中
+    mc.magnification = 12;
     M5Cardputer.Mic.config(mc);
     M5Cardputer.Mic.begin();
-    M5Cardputer.Mic.record(pcm, MAXN, 16000);  // 最长录 4s
+    M5Cardputer.Mic.record(pcm, MAXN, 16000);
     unsigned long t0 = millis();
     drawTop();
     while (M5Cardputer.Mic.isRecording()) {  // 按住 Opt 期间持续录
         M5Cardputer.Keyboard.updateKeyList();
         M5Cardputer.Keyboard.updateKeysState();
-        if (!M5Cardputer.Keyboard.keysState().opt) break;  // 松开 Opt 即停
-        drawRecAnim();  // 录音动画
+        if (!M5Cardputer.Keyboard.keysState().opt) break;  // 松开即停
+        drawRecAnim();
         delay(40);
     }
     M5Cardputer.Mic.end();
-    size_t got = (size_t)((double)(millis() - t0) / 1000.0 * 16000.0);  // 实际录到的样本数
+    size_t got = (size_t)((double)(millis() - t0) / 1000.0 * 16000.0);
     if (got > MAXN) got = MAXN;
-    // 录完重新连 WiFi 再发送
     setReply("重连网络…", C_AI);
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
     unsigned long w = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - w < 12000) delay(150);
-    if (got < 8000) { setReply("太短：按住 Opt 说完再松开", C_ERR); free(pcm); return; }
-    setReply("识别中…(whisper)", C_AI);
-    String text = macSTT((uint8_t*)pcm, got * sizeof(int16_t));
-    free(pcm);
+    if (got < 8000) { setReply("太短：按住 Opt 说完再松开", C_ERR); free(buf); return; }
+    setReply("识别中…", C_AI);
+    size_t pcmBytes = got * 2;
+    memcpy(buf, pre.c_str(), preLen);                              // 前导
+    writeWavHeader(buf + preLen, pcmBytes);                        // WAV 头（PCM 紧随其后）
+    memcpy(buf + preLen + 44 + pcmBytes, postb.c_str(), postLen);  // 结尾
+    String text = zhipuTranscribe(buf, preLen + 44 + pcmBytes + postLen);
+    free(buf);
     if (text.length() == 0) { setReply("没听清/失败：" + lastReply, C_ERR); return; }
     inputBuf = text;
     drawInput();
