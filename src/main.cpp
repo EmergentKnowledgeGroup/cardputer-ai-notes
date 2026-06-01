@@ -264,12 +264,15 @@ String stripMarker(const String& full) {
 // 返回完整文本（首字符为意图标记）；过程中流式渲染到屏幕
 String askAIStream(const String& userInput) {
     JsonDocument req;
-    req["model"] = DEEPSEEK_MODEL;
+    req["model"] = ZHIPU_MODEL;
     req["stream"] = true;
+    // 联网搜索工具（智谱服务端自动判断是否搜）
+    { JsonObject t = req["tools"].to<JsonArray>().add<JsonObject>(); t["type"] = "web_search"; t["web_search"]["enable"] = true; }
     JsonArray msgs = req["messages"].to<JsonArray>();
     String sysPrompt = String(INTENT_PROMPT);
     String nf = nowFull();
     if (nf.length()) sysPrompt += "\n（当前真实时间：" + nf + "。回答日期/星期/时间相关问题时以此为准，不要编造。）";
+    sysPrompt += "\n（遇到天气/新闻/价格/股价/最新动态等时效性问题，必须联网搜索获取真实数据，不要编造。）";
     { JsonObject m = msgs.add<JsonObject>(); m["role"] = "system"; m["content"] = sysPrompt; }
     { JsonObject m = msgs.add<JsonObject>(); m["role"] = "user"; m["content"] = userInput; }
     String body;
@@ -284,9 +287,9 @@ String askAIStream(const String& userInput) {
         http.setConnectTimeout(8000);
         http.setTimeout(25000);
         http.setReuse(false);
-        if (!http.begin(tls, "https://api.deepseek.com/v1/chat/completions")) { tls.stop(); delay(600); continue; }
+        if (!http.begin(tls, "https://open.bigmodel.cn/api/paas/v4/chat/completions")) { tls.stop(); delay(600); continue; }
         http.addHeader("Content-Type", "application/json");
-        http.addHeader("Authorization", String("Bearer ") + DEEPSEEK_KEY);
+        http.addHeader("Authorization", String("Bearer ") + ZHIPU_KEY);
         const char* hdrs[] = {"Transfer-Encoding"};
         http.collectHeaders(hdrs, 1);
         int code = http.POST(body);

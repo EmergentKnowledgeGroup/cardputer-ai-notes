@@ -17,12 +17,12 @@
 ## 架构
 ```
 Cardputer (ESP32-S3)
-  ├─ HTTPS ─▶ api.deepseek.com        AI（意图识别 / 问答，流式）
+  ├─ HTTPS ─▶ open.bigmodel.cn        智谱 GLM-4.6（意图识别/问答，流式 + 联网搜索）
   ├─ HTTPS ─▶ open.feishu.cn (docx)   记录 & 问答 存入知识库文档
   └─ HTTP  ─▶ Mac:8090 (whisper.cpp)  语音转文字（局域网，仅语音用到 Mac）
 ```
-> **为什么这套组合？** 设备走国内住宅网络（无代理）。实测：百度/DeepSeek/飞书 ✅ 直连；
-> Anthropic/OpenAI/Notion ❌ 被墙。语音识别本地跑不动，用开源 Whisper 放在 Mac 上（免费/私密/无限流）。
+> **为什么这套组合？** 设备走国内住宅网络（无代理）。实测：百度/智谱/DeepSeek/飞书 ✅ 直连；
+> Anthropic/OpenAI/Notion ❌ 被墙。AI 用**智谱 GLM-4.6**（自带联网搜索，设备直连）；语音识别本地跑不动，用开源 Whisper 放在 Mac 上（免费/私密）。
 
 ---
 
@@ -49,7 +49,7 @@ WHISPER_MODEL=~/whisper-models/ggml-medium.bin python3 mac-stt/whisper_stt_serve
 | 项 | 说明 |
 |----|------|
 | `WIFI_SSID`/`WIFI_PASS` | 2.4GHz WiFi（ESP32 不支持 5GHz）|
-| `DEEPSEEK_KEY` | platform.deepseek.com 的 `sk-` key |
+| `ZHIPU_KEY`/`ZHIPU_MODEL` | bigmodel.cn 智谱 key；模型 `glm-4.6`（自带联网搜索）|
 | `FEISHU_APP_ID`/`SECRET` | 自建应用，需开通 `docx:document` 权限并**发布版本** |
 | `FEISHU_DOC_ID` | 应用有写权限的 docx document_id |
 | `MAC_STT_HOST`/`PORT` | 跑 whisper 服务的 Mac 局域网 IP（默认 8090）|
@@ -103,4 +103,5 @@ bridge/claude_bridge.py 【已弃用】最早的 Mac 中转 Claude 订阅方案�
 1. **v1**（弃用）：Mac 上 `claude_bridge.py` 中转 Claude 订阅，依赖 Mac。
 2. **v2**：直连 DeepSeek + 飞书，脱离 Mac；前缀式交互。
 3. **v3**：全对话 + 智能意图 + DeepSeek 流式 + 滚屏。
-4. **v4（当前）**：语音输入（按住 Opt → Mac Whisper）+ 录音动画 + 问答存档 + 真实日期注入。
+4. **v4**：语音输入（按住 Opt → Mac Whisper）+ 录音动画 + 问答存档 + 真实日期注入。
+5. **v5（当前）**：AI 换 **智谱 GLM-4.6 + 联网搜索**（可查天气/新闻/实时信息，设备直连不依赖 Mac）。

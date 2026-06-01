@@ -8,9 +8,9 @@
 #define WIFI_SSID   "你的WiFi_2.4G"
 #define WIFI_PASS   "你的WiFi密码"
 
-// ---- DeepSeek（AI 处理，国内直连）----
-#define DEEPSEEK_KEY    "sk-你的key"        // platform.deepseek.com
-#define DEEPSEEK_MODEL  "deepseek-chat"
+// ---- 智谱 GLM（AI + 联网搜索，国内直连）----
+#define ZHIPU_KEY    "你的key"        // bigmodel.cn 智谱AI开放平台（形如 id.secret）
+#define ZHIPU_MODEL  "glm-4.6"       // 最新旗舰；联网搜索由代码内置 web_search 工具开启
 
 // ---- 飞书（记录 / 问答 存档到知识库文档）----
 #define FEISHU_APP_ID      "cli_你的appid"   // open.feishu.cn 自建应用
