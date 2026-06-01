@@ -17,13 +17,15 @@
 ## 架构
 ```
 Cardputer (ESP32-S3)
-  ├─ HTTPS ─▶ open.bigmodel.cn        智谱 GLM-4.6（意图识别/问答，流式 + 联网搜索）
-  ├─ HTTPS ─▶ open.bigmodel.cn        智谱 glm-asr（语音转文字，按住 Opt）
-  └─ HTTPS ─▶ open.feishu.cn (docx)   记录 & 问答 存入知识库文档
+  ├─ glm-4.6(关思考)  意图分类：1记录 / 2直接答 / 3需联网(给搜索词)
+  ├─ web_search API   marker=3 时查实时信息(天气/股价/新闻) → 再用 glm-4.6 据此简短作答
+  ├─ glm-asr          语音转文字（按住 Opt，最长 ~5s）
+  └─ open.feishu.cn   docx：记录 & 问答 都存入知识库文档
+   前三者都在 open.bigmodel.cn（智谱），一个 key 全包
 ```
 > **为什么这套组合？** 设备走国内住宅网络（无代理）。实测：百度/智谱/DeepSeek/飞书 ✅ 直连；
-> Anthropic/OpenAI/Notion ❌ 被墙。AI 与语音识别都用**智谱**（GLM-4.6 自带联网搜索、glm-asr 转写），
-> 一个 key 全搞定，**设备完全自主，不需要 Mac 开机**。
+> Anthropic/OpenAI/Notion ❌ 被墙。AI 与语音识别都用**智谱**，一个 key 全搞定，**设备完全自主，不需要 Mac 开机**。
+> 联网搜索由**模型自己判断**：闲聊/记录走 2 秒快速路径，只有天气/股价等实时问题才触发搜索（~5 秒拿真实数据）。
 
 ---
 
@@ -65,15 +67,19 @@ pio run -e cardputer -t upload
    **方案**：录音前 `WiFi.mode(WIFI_OFF)`，录完再 `begin()` 重连发送 → 这就是**每次录音后"重连网络"2-4 秒**的原因，是干净录音的必要代价。
 
 2. **语音转写直连智谱**：录音 16kHz/16bit/单声道 PCM，设备端拼成 WAV + multipart，直接 POST 到智谱 `audio/transcriptions`（`glm-asr`）。
-   **内存**：无 PSRAM、堆易碎片 → 用**单缓冲零拷贝**（录音直接录进 multipart 缓冲中部，PCM 偏移 4 字节对齐保证 DMA 安全），并**自适应时长**（5s 起，malloc 不够自动缩短，永不 OOM）。降增益 `magnification=12` 防近讲削顶。
+   **内存**：无 PSRAM、堆约 240KB → 单缓冲零拷贝（录音直接录进 multipart 缓冲中部，PCM 偏移 4 字节对齐保证 DMA）；**按可用内存定时长并预留 100KB 给随后的 TLS 上传**（否则录音缓冲吃光内存 → 上传握手 OOM → 转写返回空，表现为"没听清"）。降增益 `magnification=12` 防近讲削顶。
 
-3. **WiFi `rssi=0` 坏态**：loop 上下文发起 TLS 时射频异常致 `connect=-1`。修复：联网前检测 `RSSI()==0` 则强制重连；loop 只扫键盘不调 `M5.update()`；HTTPS 失败重试 3 次；开机预热 token。
+3. **WiFi `rssi=0` 坏态**：loop 上下文发起 TLS 时射频异常致 `connect=-1`。修复：联网前检测 `RSSI()==0` 则强制重连；loop 只扫键盘不调 `M5.update()`；HTTPS 失败重试；开机预热 token。
 
 4. **飞书写入**：自建应用进不了 wiki 协作者 → 让应用**自建文档**（天然有写权限）+ 组织内共享。需 `docx:document` 权限并发布版本。写入 `docx/v1/documents/{doc}/blocks/{doc}/children`，`index:0` 追加到顶。
 
-5. **AI 意图**：system prompt 让模型首字符输出 `1`(记录)/`2`(问答)，固件据此路由；并把**真实日期时间**注入 prompt（否则 AI 瞎编日期）；时效性问题提示词强制联网搜索。
+5. **AI 意图(1/2/3)**：prompt 让模型首字符输出 `1`记录 / `2`直接答 / `3`需联网(紧跟搜索词)，固件据此路由；**few-shot 示例**大幅提升标记遵循率（否则偶尔漏标记，把搜索词当答案回显）。注入真实日期时间（否则瞎编）。
 
-6. **诊断探针** `src/reach_test.cpp`：`pio run -e reachtest -t upload` 测各域名设备端可达性。
+6. **联网搜索两步走 + 关思考（核心坑）**：智谱把 `glm-4.6` 路由到思考模型 `glm-4.7-ali`，开思考（尤其配 chat 内置 web_search 工具）会陷 50s+ 思维链、只出 `reasoning_content` 无 `content` → 设备超时拿到空回复。**修复**：所有 chat 调用 `thinking:disabled`；联网改用**独立 `web_search` API**（绕开思考模型）取结果，再喂给关思考的 glm-4.6 作答。搜索正文必须**按 UTF-8 字符边界截断**（从多字节中文中间切 → 非法 UTF-8 → 智谱 400）。
+
+7. **飞书偶发 -1**：连续多次 TLS 后对 feishu 首连偶尔 `connection refused`（`maxblk` 显示内存充足，非碎片）→ `httpsPOST` 失败退避 + 重连 WiFi 重试 4 次自动救回。
+
+8. **诊断**：串口触发口 `T:文字`（Mac `printf 'T:你好\n' > /dev/cu.usbmodemXXX` 即可不用键盘/麦克风测 AI→飞书全链路）；`src/reach_test.cpp` 测域名可达性。
 
 ---
 
@@ -93,4 +99,5 @@ bridge/claude_bridge.py 【已弃用】最早的 Mac 中转 Claude 订阅方案�
 3. **v3**：全对话 + 智能意图 + 流式 + 滚屏。
 4. **v4**：语音输入（按住 Opt → Mac Whisper）+ 录音动画 + 问答存档 + 真实日期注入。
 5. **v5**：AI 换 **智谱 GLM-4.6 + 联网搜索**（可查天气/新闻/实时信息，设备直连）。
-6. **v6（当前）**：**语音转写也改设备直连智谱 glm-asr**（弃用 Mac Whisper），单缓冲零拷贝 + 自适应时长（~5s）。**至此全程不依赖 Mac**。
+6. **v6**：**语音转写也改设备直连智谱 glm-asr**（弃用 Mac Whisper），单缓冲零拷贝 + 自适应时长（~5s）。**至此全程不依赖 Mac**。
+7. **v7（当前）**：联网搜索修复并增强——意图三分类（记录/直答/需联网），独立 `web_search` API + 关思考（绕开思维链死循环），UTF-8 安全截断，飞书写入失败重连重试。三大功能（最新模型 / 联网搜索 / 飞书同步）全部端到端实测通过（真实天气、股价已验证写入）。

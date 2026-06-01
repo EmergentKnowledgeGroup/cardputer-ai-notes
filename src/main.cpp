@@ -18,10 +18,16 @@
 
 // 意图识别 system prompt：第一个字符 1=记录 / 2=问答
 static const char* INTENT_PROMPT =
-    "你是掌机速记助手，判断用户每句话的意图并严格按格式输出：\n"
-    "- 若用户在记录事项/想法/待办/信息：第一个字符输出数字 1，紧跟你帮其整理后的简洁记录文本。\n"
-    "- 若用户在提问/闲聊/下达指令：第一个字符输出数字 2，紧跟简短中文回答（60字内）。\n"
-    "硬性要求：输出的第一个字符必须是 1 或 2，后面不要加引号或任何其它前缀。";
+    "你是掌机速记助手，根据用户输入输出，第一个字符必须是数字 1/2/3：\n"
+    "- 记录事项/想法/待办/信息 → 1，紧跟整理后的简洁记录。\n"
+    "- 能直接回答的提问/闲聊/指令(含日期、星期、时间，用下方给的真实时间回答) → 2，紧跟60字内回答。\n"
+    "- 必须实时联网才知道的(天气/新闻/股价/汇率/赛事比分/最新动态等) → 3，紧跟一个简洁搜索关键词，不要自己作答。\n"
+    "务必以 1、2 或 3 开头，不加引号或其它前缀。示例：\n"
+    "明天下午三点开会 → 1明天下午三点开会\n"
+    "你是谁 → 2我是你的掌机速记助手\n"
+    "现在几点 → 2现在14:30\n"
+    "北京今天天气怎么样 → 3北京天气\n"
+    "英伟达股价 → 3英伟达股价";
 
 static const int SCR_W = 240, SCR_H = 135;
 static const int TOP_H = 15, INPUT_H = 16;
@@ -192,10 +198,10 @@ bool connectWiFi() {
 int httpsPOST(const String& url, const String& auth, const String& body, String& out) {
     ensureWifi();
     int code = -1;
-    for (int attempt = 1; attempt <= 3; attempt++) {
+    for (int attempt = 1; attempt <= 4; attempt++) {
         tls.stop();
         tls.setInsecure();
-        tls.setTimeout(10);
+        tls.setTimeout(12);
         HTTPClient http;
         http.setConnectTimeout(8000);
         http.setTimeout(15000);
@@ -208,7 +214,14 @@ int httpsPOST(const String& url, const String& auth, const String& body, String&
         http.end();
         tls.stop();
         if (code > 0) break;
-        delay(700);
+        // 连接层失败：打印内存(判碎片) + 退避 + 重连 WiFi 再试（feishu 偶发 -1 connection refused）
+        Serial.printf("[post] fail code=%d free=%u maxblk=%u\n", code, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+        delay(500 * attempt);
+        WiFi.disconnect();
+        delay(150);
+        WiFi.begin(WIFI_SSID, WIFI_PASS);
+        unsigned long w = millis();
+        while (WiFi.status() != WL_CONNECTED && millis() - w < 8000) delay(150);
     }
     return code;
 }
@@ -243,6 +256,7 @@ bool feishuSaveNote(const String& text) {
     serializeJson(req, body);
     int code = httpsPOST(url, String("Bearer ") + feishuToken, body, out);
     if (code == 401) { feishuToken = ""; if (feishuEnsureToken()) code = httpsPOST(url, String("Bearer ") + feishuToken, body, out); }
+    Serial.printf("[feishu] http=%d resp=%s\n", code, out.substring(0, 180).c_str());
     if (code != 200) { lastReply = "飞书写入 HTTP" + String(code); return false; }
     JsonDocument d;
     if (deserializeJson(d, out)) return false;
@@ -252,7 +266,7 @@ bool feishuSaveNote(const String& text) {
 
 // 去掉首位意图标记，返回展示内容
 String stripMarker(const String& full) {
-    if (full.length() && (full[0] == '1' || full[0] == '2')) {
+    if (full.length() && (full[0] == '1' || full[0] == '2' || full[0] == '3')) {
         String s = full.substring(1);
         s.trim();
         return s;
@@ -260,24 +274,10 @@ String stripMarker(const String& full) {
     return full;
 }
 
-// ---------------- DeepSeek 流式 ----------------
-// 返回完整文本（首字符为意图标记）；过程中流式渲染到屏幕
-String askAIStream(const String& userInput) {
-    JsonDocument req;
-    req["model"] = ZHIPU_MODEL;
-    req["stream"] = true;
-    // 联网搜索工具（智谱服务端自动判断是否搜）
-    { JsonObject t = req["tools"].to<JsonArray>().add<JsonObject>(); t["type"] = "web_search"; t["web_search"]["enable"] = true; }
-    JsonArray msgs = req["messages"].to<JsonArray>();
-    String sysPrompt = String(INTENT_PROMPT);
-    String nf = nowFull();
-    if (nf.length()) sysPrompt += "\n（当前真实时间：" + nf + "。回答日期/星期/时间相关问题时以此为准，不要编造。）";
-    sysPrompt += "\n（遇到天气/新闻/价格/股价/最新动态等时效性问题，必须联网搜索获取真实数据，不要编造。）";
-    { JsonObject m = msgs.add<JsonObject>(); m["role"] = "system"; m["content"] = sysPrompt; }
-    { JsonObject m = msgs.add<JsonObject>(); m["role"] = "user"; m["content"] = userInput; }
-    String body;
-    serializeJson(req, body);
-
+// ---------------- 智谱流式核心 ----------------
+// 发送构造好的 chat body，流式渲染到屏幕并返回完整 content。
+// stripLead=true：按意图标记(1/2/3)裁剪后显示（意图调用）；false：原样显示（作答）。
+String streamChat(const String& body, bool stripLead) {
     for (int attempt = 1; attempt <= 3; attempt++) {
         ensureWifi();
         tls.stop();
@@ -341,18 +341,86 @@ String askAIStream(const String& userInput) {
                 const char* c = d["choices"][0]["delta"]["content"];
                 if (c && *c) {
                     full += c;
-                    lastReply = stripMarker(full);
+                    lastReply = stripLead ? stripMarker(full) : full;
                     if (lastReply.length() == 0) lastReply = "…";
                     stickBottom = true;
                     drawChat();
+                } else if (full.length() == 0) {  // 万一智谱仍走思考：显示进度，别让屏幕空白
+                    const char* rc = d["choices"][0]["delta"]["reasoning_content"];
+                    if (rc && *rc) { lastReply = "思考中…"; stickBottom = true; drawChat(); }
                 }
             }
         }
         http.end();
         tls.stop();
-        return full;
+        return full.length() ? full : String("2[无回复，请重试]");
     }
     return "2[AI 连接失败，请重试]";
+}
+
+// 意图分类（关思考，快）：返回 1记录 / 2直接答 / 3+搜索词
+String askAIStream(const String& userInput) {
+    JsonDocument req;
+    req["model"] = ZHIPU_MODEL;
+    req["stream"] = true;
+    req["thinking"]["type"] = "disabled";  // 关思考，否则陷思维链死循环
+    JsonArray msgs = req["messages"].to<JsonArray>();
+    String sysPrompt = String(INTENT_PROMPT);
+    String nf = nowFull();
+    if (nf.length()) sysPrompt += "\n（当前真实时间：" + nf + "。日期/星期/时间以此为准，不要编造。）";
+    { JsonObject m = msgs.add<JsonObject>(); m["role"] = "system"; m["content"] = sysPrompt; }
+    { JsonObject m = msgs.add<JsonObject>(); m["role"] = "user"; m["content"] = userInput; }
+    String body;
+    serializeJson(req, body);
+    return streamChat(body, true);
+}
+
+// 带联网搜索结果作答（关思考）：把真实片段喂给模型，简短中文回答
+String chatAnswer(const String& userInput, const String& searchCtx) {
+    JsonDocument req;
+    req["model"] = ZHIPU_MODEL;
+    req["stream"] = true;
+    req["thinking"]["type"] = "disabled";
+    JsonArray msgs = req["messages"].to<JsonArray>();
+    String sys = "你是掌机助手。下面是联网搜到的实时资料，据此用简短中文回答（60字内，只给结论，不罗列来源）。";
+    String nf = nowFull();
+    if (nf.length()) sys += "\n（当前真实时间：" + nf + "。）";
+    sys += "\n【搜索资料】\n" + searchCtx;
+    { JsonObject m = msgs.add<JsonObject>(); m["role"] = "system"; m["content"] = sys; }
+    { JsonObject m = msgs.add<JsonObject>(); m["role"] = "user"; m["content"] = userInput; }
+    String body;
+    serializeJson(req, body);
+    return streamChat(body, false);
+}
+
+// 智谱独立 Web Search（绕开思考模型）→ top-3 标题+正文拼接（截断控内存）
+String zhipuWebSearch(const String& query) {
+    JsonDocument req;
+    req["search_engine"] = "search_std";
+    req["search_query"] = query;
+    req["count"] = 5;
+    String body, out;
+    serializeJson(req, body);
+    int code = httpsPOST("https://open.bigmodel.cn/api/paas/v4/web_search",
+                         String("Bearer ") + ZHIPU_KEY, body, out);
+    Serial.printf("[search] http=%d len=%d\n", code, (int)out.length());
+    if (code != 200) return "";
+    JsonDocument d;
+    if (deserializeJson(d, out)) return "";
+    String ctx = "";
+    int n = 0;
+    for (JsonObject r : d["search_result"].as<JsonArray>()) {
+        String title = String((const char*)(r["title"] | ""));
+        String content = String((const char*)(r["content"] | ""));
+        if (content.length() > 200) {  // UTF-8 安全截断：不能从多字节中文字符中间切，否则非法UTF-8→智谱400
+            size_t cut = 200;
+            while (cut > 0 && ((uint8_t)content[cut] & 0xC0) == 0x80) cut--;  // 退到字符边界
+            content = content.substring(0, cut);
+        }
+        ctx += "- " + title + "：" + content + "\n";
+        if (++n >= 3) break;
+    }
+    return ctx;
 }
 
 // ---------------- 提交（核心交互）----------------
@@ -362,6 +430,7 @@ void submit() {
     q.trim();
     if (q.length() == 0) return;
 
+    Serial.printf("[submit] q=%s\n", q.c_str());
     lastUser = "> " + q;
     scrollOffset = 0;
     setReply("…", C_AI);
@@ -369,6 +438,16 @@ void submit() {
     String full = askAIStream(q);
     char marker = full.length() ? full[0] : '2';
     String content = stripMarker(full);
+    Serial.printf("[submit] marker=%c content=%s\n", marker, content.substring(0, 80).c_str());
+
+    if (marker == '3') {  // 需联网：content 是搜索关键词
+        setReply("联网搜索中…", C_AI);
+        String ctx = zhipuWebSearch(content.length() ? content : q);
+        if (ctx.length() == 0) { setReply("联网搜索失败，稍后再试", C_ERR); return; }
+        setReply("整理答案中…", C_AI);
+        content = chatAnswer(q, ctx);   // 带真实资料作答（无标记）
+        marker = '2';                   // 之后按问答处理（显示 + 存档）
+    }
 
     if (marker == '1') {  // 记录
         String ts = nowStamp();
@@ -376,11 +455,12 @@ void submit() {
         bool ok = feishuSaveNote(pre + content);
         setReply((ok ? "已记录 √\n" : "保存失败:" + lastReply + "\n") + content,
                  ok ? C_OK : C_ERR);
-    } else {  // 问答：显示 + 也存档到飞书
-        setReply(content.length() ? content : "(空)", C_AI);
+    } else {  // 问答：显示 + 也存档到飞书（失败要可见，不再静默）
         String ts = nowStamp();
         String pre = ts.length() ? ("[" + ts + "] ") : "";
-        feishuSaveNote(pre + "[问] " + q + "  [答] " + content);
+        bool ok = feishuSaveNote(pre + "[问] " + q + "  [答] " + content);
+        setReply(content.length() ? (content + (ok ? "" : "\n⚠ 未同步飞书:" + lastReply)) : "(空)",
+                 ok ? C_AI : C_ERR);
     }
 }
 
@@ -442,13 +522,16 @@ void voiceCapture() {
     }
     String postb = "\r\n--" STT_BND "--\r\n";
     size_t preLen = pre.length(), postLen = postb.length();
-    // 自适应时长：从 5s 起，内存不够自动缩短（单缓冲零拷贝，永不 OOM）
-    size_t MAXN = 0;
-    uint8_t* buf = NULL;
-    for (int secs = 5; secs >= 2 && !buf; secs--) {
-        MAXN = (size_t)secs * 16000;
-        buf = (uint8_t*)malloc(preLen + 44 + MAXN * 2 + postLen);
-    }
+    // 按可用内存定录音时长：关键是给随后的 TLS 上传预留 ~100KB，
+    // 否则录音缓冲吃光内存 → 上传握手 OOM → 转写返回空（表现为"没听清"）。
+    size_t overhead = preLen + 44 + postLen;
+    size_t freeHeap = ESP.getFreeHeap();
+    const size_t RESERVE = 100000;  // 预留给 TLS POST + 系统
+    size_t MAXN = (freeHeap > RESERVE + overhead) ? (freeHeap - RESERVE - overhead) / 2 : 0;
+    if (MAXN > (size_t)5 * 16000) MAXN = (size_t)5 * 16000;  // 上限 5s
+    Serial.printf("[voice] freeHeap=%u MAXN=%u (~%.1fs)\n", (unsigned)freeHeap, (unsigned)MAXN, MAXN / 16000.0);
+    uint8_t* buf = (MAXN >= 16000) ? (uint8_t*)malloc(overhead + MAXN * 2) : NULL;
+    while (!buf && MAXN > 16000) { MAXN -= 8000; buf = (uint8_t*)malloc(overhead + MAXN * 2); }  // 碎片回退
     if (!buf) { setReply("内存不足，无法录音", C_ERR); return; }
     int16_t* pcm = (int16_t*)(buf + preLen + 44);  // 录音直接录进缓冲中部
     lastUser = "🎤 语音输入";
@@ -515,6 +598,12 @@ void setup() {
 }
 
 void loop() {
+    // 调试触发口：Mac 端 `printf 'T:你好\n' > /dev/cu.usbmodemXXX` 即可注入一句话跑 AI→飞书
+    if (Serial.available()) {
+        String s = Serial.readStringUntil('\n');
+        s.trim();
+        if (s.startsWith("T:")) { inputBuf = s.substring(2); drawInput(); submit(); return; }
+    }
     M5Cardputer.Keyboard.updateKeyList();
     M5Cardputer.Keyboard.updateKeysState();
     if (M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()) {
