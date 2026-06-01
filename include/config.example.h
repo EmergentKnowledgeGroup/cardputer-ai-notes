@@ -1,24 +1,23 @@
 #pragma once
 // ============================================================
-//  把本文件复制为 config.h 再填入你的信息（config.h 不会进 git）
+//  复制为 config.h 再填入你的信息（config.h 不进 git）
 //  cp include/config.example.h include/config.h
 // ============================================================
 
-// ---- WiFi（注意：ESP32 只支持 2.4GHz，填 2.4G 的那个）----
-#define WIFI_SSID   "你的WiFi名称_2.4G"
+// ---- WiFi（必须 2.4GHz，ESP32 不支持 5GHz）----
+#define WIFI_SSID   "你的WiFi_2.4G"
 #define WIFI_PASS   "你的WiFi密码"
 
-// ---- 大模型后端（任意 OpenAI 兼容接口）----
-// USE_TLS: 1 = https（云端，如 DeepSeek/OpenAI）；0 = http（局域网，如本机 Ollama）
-#define USE_TLS     1
-#define API_HOST    "api.deepseek.com"     // 只填域名/IP，别带 https://
-#define API_PORT    443                    // https=443；本地 Ollama=11434
-#define API_PATH    "/v1/chat/completions"
-#define API_KEY     "sk-你的key"            // Ollama 随便填 "ollama"
-#define API_MODEL   "deepseek-chat"        // 例：gpt-4o-mini / deepseek-chat / qwen2.5:3b
+// ---- DeepSeek（AI 处理，国内直连）----
+#define DEEPSEEK_KEY    "sk-你的key"        // platform.deepseek.com
+#define DEEPSEEK_MODEL  "deepseek-chat"
 
-// 常用预设（取消注释其一即可）：
-//   DeepSeek : HOST="api.deepseek.com"  PORT=443  KEY="sk-..."  MODEL="deepseek-chat"  USE_TLS=1
-//   OpenAI   : HOST="api.openai.com"    PORT=443  KEY="sk-..."  MODEL="gpt-4o-mini"    USE_TLS=1
-//   Moonshot : HOST="api.moonshot.cn"   PORT=443  KEY="sk-..."  MODEL="moonshot-v1-8k" USE_TLS=1
-//   本地Ollama: HOST="192.168.x.x"      PORT=11434 KEY="ollama" MODEL="qwen2.5:3b"     USE_TLS=0
+// ---- 飞书（记录 / 问答 存档到知识库文档）----
+#define FEISHU_APP_ID      "cli_你的appid"   // open.feishu.cn 自建应用
+#define FEISHU_APP_SECRET  "你的appsecret"   // 需开通 docx:document 权限并发布版本
+#define FEISHU_DOC_ID      "你的文档token"   // 应用有写权限的 docx document_id
+
+// ---- 语音识别：Mac 上的开源 whisper.cpp 服务（局域网）----
+//  Mac 需运行 mac-stt/whisper_stt_server.py（见 README）
+#define MAC_STT_HOST   "192.168.1.x"        // 跑 whisper 服务的 Mac 局域网 IP
+#define MAC_STT_PORT   8090

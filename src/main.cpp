@@ -13,6 +13,7 @@
 #include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
 #include <time.h>
+#include "mbedtls/base64.h"
 #include "config.h"
 
 // 意图识别 system prompt：第一个字符 1=记录 / 2=问答
@@ -52,6 +53,17 @@ String nowStamp() {
     if (!getLocalTime(&t, 200)) return "";
     char b[20];
     strftime(b, sizeof(b), "%m-%d %H:%M", &t);
+    return String(b);
+}
+
+// 完整日期+星期，喂给 AI 让它答对时间类问题
+String nowFull() {
+    struct tm t;
+    if (!getLocalTime(&t, 200)) return "";
+    static const char* wd[] = {"日", "一", "二", "三", "四", "五", "六"};
+    char b[64];
+    snprintf(b, sizeof(b), "%04d年%02d月%02d日 星期%s %02d:%02d",
+             t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, wd[t.tm_wday], t.tm_hour, t.tm_min);
     return String(b);
 }
 
@@ -119,6 +131,28 @@ void redrawAll() { drawTop(); drawChat(); drawInput(); }
 void setReply(const String& s, uint16_t col, bool stick = true) {
     lastReply = s; replyColor = col; stickBottom = stick;
     redrawAll();
+}
+
+// 录音动画：脉冲红点 + 滚动声波条
+void drawRecAnim() {
+    chat.fillSprite(C_BG);
+    chat.setFont(&fonts::efontCN_16);
+    chat.setTextSize(1);
+    unsigned long t = millis();
+    int dotR = 5 + (int)((t / 80) % 6);  // 脉冲红点
+    chat.fillCircle(12, 14, dotR, C_ERR);
+    chat.setTextColor(C_ERR);
+    chat.setCursor(26, 6);
+    chat.print("录音中");
+    chat.setTextColor(TFT_DARKGREY);
+    chat.setCursor(2, 30);
+    chat.print("按住 Opt 说话，松开结束");
+    int base = CHAT_H - 4;
+    for (int i = 0; i < 9; i++) {
+        int h = 5 + (int)((t / 60 + i * 7) % 26);
+        chat.fillRect(18 + i * 23, base - h, 12, h, TFT_GREENYELLOW);
+    }
+    chat.pushSprite(0, CHAT_Y);
 }
 
 // ---------------- WiFi ----------------
@@ -233,7 +267,10 @@ String askAIStream(const String& userInput) {
     req["model"] = DEEPSEEK_MODEL;
     req["stream"] = true;
     JsonArray msgs = req["messages"].to<JsonArray>();
-    { JsonObject m = msgs.add<JsonObject>(); m["role"] = "system"; m["content"] = INTENT_PROMPT; }
+    String sysPrompt = String(INTENT_PROMPT);
+    String nf = nowFull();
+    if (nf.length()) sysPrompt += "\n（当前真实时间：" + nf + "。回答日期/星期/时间相关问题时以此为准，不要编造。）";
+    { JsonObject m = msgs.add<JsonObject>(); m["role"] = "system"; m["content"] = sysPrompt; }
     { JsonObject m = msgs.add<JsonObject>(); m["role"] = "user"; m["content"] = userInput; }
     String body;
     serializeJson(req, body);
@@ -336,9 +373,77 @@ void submit() {
         bool ok = feishuSaveNote(pre + content);
         setReply((ok ? "已记录 √\n" : "保存失败:" + lastReply + "\n") + content,
                  ok ? C_OK : C_ERR);
-    } else {  // 问答（流式已显示，定格）
+    } else {  // 问答：显示 + 也存档到飞书
         setReply(content.length() ? content : "(空)", C_AI);
+        String ts = nowStamp();
+        String pre = ts.length() ? ("[" + ts + "] ") : "";
+        feishuSaveNote(pre + "[问] " + q + "  [答] " + content);
     }
+}
+
+// ---------------- 语音：Mac whisper 服务（局域网，原始 PCM）----------------
+String macSTT(const uint8_t* pcm, size_t bytes) {
+    ensureWifi();
+    WiFiClient client;  // 明文 HTTP（局域网，无需 TLS）
+    HTTPClient http;
+    http.setConnectTimeout(5000);
+    http.setTimeout(90000);  // whisper 转写需要几秒
+    String url = String("http://") + MAC_STT_HOST + ":" + String(MAC_STT_PORT) + "/stt";
+    if (!http.begin(client, url)) { lastReply = "STT连接失败"; return ""; }
+    http.addHeader("Content-Type", "application/octet-stream");
+    int code = http.POST((uint8_t*)pcm, bytes);
+    String out = (code > 0) ? http.getString() : http.errorToString(code);
+    http.end();
+    Serial.printf("[stt] http=%d resp=%s\n", code, out.substring(0, 160).c_str());
+    if (code != 200) { lastReply = "STT(Mac)HTTP" + String(code) + " 查Mac服务/IP"; return ""; }
+    JsonDocument d;
+    if (deserializeJson(d, out)) { lastReply = "STT解析失败"; return ""; }
+    const char* t = d["text"];
+    return t ? String(t) : "";
+}
+
+// ---------------- 语音录制 + 识别 ----------------
+void voiceCapture() {
+    const size_t MAXN = (size_t)4 * 16000;  // 最长 4s
+    int16_t* pcm = (int16_t*)malloc(MAXN * sizeof(int16_t));
+    if (!pcm) { setReply("内存不足，无法录音", C_ERR); return; }
+    lastUser = "🎤 语音输入";
+    setReply("准备…", C_AI);
+    // 关 WiFi 再录音：否则 WiFi 射频会严重干扰 PDM 麦克风（实测噪声 6190→12）
+    WiFi.mode(WIFI_OFF);
+    delay(250);
+    M5Cardputer.Speaker.end();
+    auto mc = M5Cardputer.Mic.config();
+    mc.magnification = 12;  // 灵敏度与不削顶折中
+    M5Cardputer.Mic.config(mc);
+    M5Cardputer.Mic.begin();
+    M5Cardputer.Mic.record(pcm, MAXN, 16000);  // 最长录 4s
+    unsigned long t0 = millis();
+    drawTop();
+    while (M5Cardputer.Mic.isRecording()) {  // 按住 Opt 期间持续录
+        M5Cardputer.Keyboard.updateKeyList();
+        M5Cardputer.Keyboard.updateKeysState();
+        if (!M5Cardputer.Keyboard.keysState().opt) break;  // 松开 Opt 即停
+        drawRecAnim();  // 录音动画
+        delay(40);
+    }
+    M5Cardputer.Mic.end();
+    size_t got = (size_t)((double)(millis() - t0) / 1000.0 * 16000.0);  // 实际录到的样本数
+    if (got > MAXN) got = MAXN;
+    // 录完重新连 WiFi 再发送
+    setReply("重连网络…", C_AI);
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    unsigned long w = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - w < 12000) delay(150);
+    if (got < 8000) { setReply("太短：按住 Opt 说完再松开", C_ERR); free(pcm); return; }
+    setReply("识别中…(whisper)", C_AI);
+    String text = macSTT((uint8_t*)pcm, got * sizeof(int16_t));
+    free(pcm);
+    if (text.length() == 0) { setReply("没听清/失败：" + lastReply, C_ERR); return; }
+    inputBuf = text;
+    drawInput();
+    submit();  // 识别结果走智能意图：记录 or 问答
 }
 
 // ---------------- 生命周期 ----------------
@@ -356,7 +461,7 @@ void setup() {
         configTime(8 * 3600, 0, "ntp.aliyun.com", "ntp.tencent.com", "cn.pool.ntp.org");
         setReply("联网成功，预热中…", C_AI);
         feishuEnsureToken();
-        setReply("就绪。直接打字跟我说话：\n记事我帮你存飞书，提问我直接答。", C_OK);
+        setReply("就绪。打字 或 按 Opt 说话：\n记事存飞书 / 提问直接答。", C_OK);
     } else {
         setReply("WiFi 连接失败，检查 config.h", C_ERR);
     }
@@ -376,6 +481,8 @@ void loop() {
             drawChat();
             return;
         }
+        // Opt 键 = 语音输入
+        if (st.opt) { voiceCapture(); return; }
         bool changed = false;
         for (auto c : st.word) { inputBuf += c; changed = true; }
         if (st.del && inputBuf.length() > 0) { inputBuf.remove(inputBuf.length() - 1); changed = true; }
