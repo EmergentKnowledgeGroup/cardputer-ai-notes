@@ -37,6 +37,25 @@ pio run -e cardputer -t upload
 ```
 烧录完即用——不需要在 Mac 上跑任何服务。
 
+### 离线队列回放 smoke
+
+运行一个公开安全的离线队列回放模拟，不需要 Cardputer 设备、飞书、智谱、
+WiFi、密钥或真实笔记：
+
+```bash
+python scripts/offline_queue_replay_smoke.py
+```
+
+预期输出：
+
+```text
+Cardputer offline queue replay smoke: 4 scenarios checked, 4 passed, 0 failed
+```
+
+该命令读取 `tests/fixtures/offline-queue-replay/scenarios.json`，并写入
+`reports/offline-queue-replay-smoke.json`。覆盖内容包括离线笔记入队、重连后
+回放、重复回放去重、失败上传重试，以及已完成本地状态清理。
+
 ### config.h 配置项
 | 项 | 说明 |
 |----|------|

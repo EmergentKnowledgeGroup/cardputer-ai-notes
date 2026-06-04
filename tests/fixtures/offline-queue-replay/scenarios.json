@@ -1,0 +1,108 @@
+{
+  "fixture_name": "public_cardputer_offline_queue_replay_v1",
+  "scenarios": [
+    {
+      "id": "queued_note_replays_after_reconnect",
+      "description": "A note captured while offline is uploaded once when connectivity returns.",
+      "events": [
+        {
+          "type": "capture_offline",
+          "note": {
+            "id": "note-001",
+            "target": "feishu_doc",
+            "content": "Synthetic note: check the display cable after lunch."
+          }
+        },
+        { "type": "reconnect" },
+        { "type": "cleanup" }
+      ],
+      "expected": {
+        "delivered_ids": ["note-001"],
+        "pending_ids": [],
+        "ignored_duplicates": [],
+        "failed_once_ids": [],
+        "upload_count": 1
+      }
+    },
+    {
+      "id": "duplicate_replay_does_not_double_upload",
+      "description": "A replayed note with an already delivered id is ignored.",
+      "events": [
+        {
+          "type": "capture_offline",
+          "note": {
+            "id": "note-002",
+            "target": "feishu_doc",
+            "content": "Synthetic note: confirm firmware build number."
+          }
+        },
+        { "type": "reconnect" },
+        {
+          "type": "duplicate_replay",
+          "note": {
+            "id": "note-002",
+            "target": "feishu_doc",
+            "content": "Synthetic duplicate: confirm firmware build number."
+          }
+        },
+        { "type": "cleanup" }
+      ],
+      "expected": {
+        "delivered_ids": ["note-002"],
+        "pending_ids": [],
+        "ignored_duplicates": ["note-002"],
+        "failed_once_ids": [],
+        "upload_count": 1
+      }
+    },
+    {
+      "id": "failed_upload_retries_on_next_reconnect",
+      "description": "A transient upload failure remains queued and succeeds on the next reconnect.",
+      "fail_once": ["note-003"],
+      "events": [
+        {
+          "type": "capture_offline",
+          "note": {
+            "id": "note-003",
+            "target": "llm_then_feishu",
+            "content": "Synthetic note: summarize the offline voice memo."
+          }
+        },
+        { "type": "reconnect" },
+        { "type": "reconnect" },
+        { "type": "cleanup" }
+      ],
+      "expected": {
+        "delivered_ids": ["note-003"],
+        "pending_ids": [],
+        "ignored_duplicates": [],
+        "failed_once_ids": ["note-003"],
+        "upload_count": 1
+      }
+    },
+    {
+      "id": "cleanup_keeps_unfinished_note_pending",
+      "description": "Cleanup removes delivered notes but keeps an unfinished failed note queued.",
+      "fail_once": ["note-004"],
+      "events": [
+        {
+          "type": "capture_offline",
+          "note": {
+            "id": "note-004",
+            "target": "feishu_doc",
+            "content": "Synthetic note: retry this one later."
+          }
+        },
+        { "type": "reconnect" },
+        { "type": "cleanup" }
+      ],
+      "expected": {
+        "delivered_ids": [],
+        "pending_ids": ["note-004"],
+        "ignored_duplicates": [],
+        "failed_once_ids": ["note-004"],
+        "upload_count": 0
+      }
+    }
+  ]
+}

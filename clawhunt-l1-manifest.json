@@ -1,0 +1,24 @@
+{
+  "protocol": "ClawHunt L1 Delivery Protocol",
+  "version": 1,
+  "problem_id": 186,
+  "title": "Add Cardputer AI Notes offline queue replay test",
+  "delivery_type": "repo_patch",
+  "public_safe": true,
+  "requires_private_credentials": false,
+  "requires_device": false,
+  "requires_feishu": false,
+  "requires_llm": false,
+  "requires_live_services": false,
+  "exact_verification_command": "python scripts/offline_queue_replay_smoke.py",
+  "expected_output": "Cardputer offline queue replay smoke: 4 scenarios checked, 4 passed, 0 failed",
+  "artifacts": [
+    "scripts/offline_queue_replay_smoke.py",
+    "tests/fixtures/offline-queue-replay/scenarios.json",
+    "reports/offline-queue-replay-smoke.json"
+  ],
+  "notes": [
+    "The fixture uses synthetic notes only and does not contact Feishu, LLM providers, WiFi, or a Cardputer device.",
+    "The smoke covers queued note replay, reconnect delivery, duplicate replay suppression, failed upload retry, and cleanup behavior."
+  ]
+}

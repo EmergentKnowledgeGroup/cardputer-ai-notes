@@ -1,0 +1,145 @@
+{
+  "schema_version": 1,
+  "fixture": "public_cardputer_offline_queue_replay_v1",
+  "public_safety": {
+    "uses_real_notes": false,
+    "requires_feishu": false,
+    "requires_llm": false,
+    "requires_device": false,
+    "uses_live_services": false
+  },
+  "summary": {
+    "scenarios_checked": 4,
+    "passed": 4,
+    "failed": 0,
+    "line": "Cardputer offline queue replay smoke: 4 scenarios checked, 4 passed, 0 failed"
+  },
+  "results": [
+    {
+      "scenario_id": "queued_note_replays_after_reconnect",
+      "description": "A note captured while offline is uploaded once when connectivity returns.",
+      "passed": true,
+      "actual": {
+        "delivered_ids": [
+          "note-001"
+        ],
+        "pending_ids": [],
+        "ignored_duplicates": [],
+        "failed_once_ids": [],
+        "upload_count": 1
+      },
+      "expected": {
+        "delivered_ids": [
+          "note-001"
+        ],
+        "pending_ids": [],
+        "ignored_duplicates": [],
+        "failed_once_ids": [],
+        "upload_count": 1
+      },
+      "uploads": [
+        {
+          "id": "note-001",
+          "target": "feishu_doc",
+          "content_preview": "Synthetic note: check the display cable after lu"
+        }
+      ]
+    },
+    {
+      "scenario_id": "duplicate_replay_does_not_double_upload",
+      "description": "A replayed note with an already delivered id is ignored.",
+      "passed": true,
+      "actual": {
+        "delivered_ids": [
+          "note-002"
+        ],
+        "pending_ids": [],
+        "ignored_duplicates": [
+          "note-002"
+        ],
+        "failed_once_ids": [],
+        "upload_count": 1
+      },
+      "expected": {
+        "delivered_ids": [
+          "note-002"
+        ],
+        "pending_ids": [],
+        "ignored_duplicates": [
+          "note-002"
+        ],
+        "failed_once_ids": [],
+        "upload_count": 1
+      },
+      "uploads": [
+        {
+          "id": "note-002",
+          "target": "feishu_doc",
+          "content_preview": "Synthetic note: confirm firmware build number."
+        }
+      ]
+    },
+    {
+      "scenario_id": "failed_upload_retries_on_next_reconnect",
+      "description": "A transient upload failure remains queued and succeeds on the next reconnect.",
+      "passed": true,
+      "actual": {
+        "delivered_ids": [
+          "note-003"
+        ],
+        "pending_ids": [],
+        "ignored_duplicates": [],
+        "failed_once_ids": [
+          "note-003"
+        ],
+        "upload_count": 1
+      },
+      "expected": {
+        "delivered_ids": [
+          "note-003"
+        ],
+        "pending_ids": [],
+        "ignored_duplicates": [],
+        "failed_once_ids": [
+          "note-003"
+        ],
+        "upload_count": 1
+      },
+      "uploads": [
+        {
+          "id": "note-003",
+          "target": "llm_then_feishu",
+          "content_preview": "Synthetic note: summarize the offline voice memo"
+        }
+      ]
+    },
+    {
+      "scenario_id": "cleanup_keeps_unfinished_note_pending",
+      "description": "Cleanup removes delivered notes but keeps an unfinished failed note queued.",
+      "passed": true,
+      "actual": {
+        "delivered_ids": [],
+        "pending_ids": [
+          "note-004"
+        ],
+        "ignored_duplicates": [],
+        "failed_once_ids": [
+          "note-004"
+        ],
+        "upload_count": 0
+      },
+      "expected": {
+        "delivered_ids": [],
+        "pending_ids": [
+          "note-004"
+        ],
+        "ignored_duplicates": [],
+        "failed_once_ids": [
+          "note-004"
+        ],
+        "upload_count": 0
+      },
+      "uploads": []
+    }
+  ]
+}
